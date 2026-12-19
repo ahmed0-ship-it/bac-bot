@@ -11,6 +11,10 @@ const MODELS = (process.env.GEMINI_MODEL || 'gemini-2.5-flash,gemini-2.5-flash-l
 const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://ahmed0-ship-it.github.io,http://localhost:8080')
   .split(',').map(function (s) { return s.trim(); }).filter(Boolean);
 const DAILY_CAP = Number(process.env.DAILY_CAP || 300);
+const PROVIDER = (process.env.AI_PROVIDER || (API_KEY.indexOf('gsk_') === 0 ? 'groq' : 'gemini')).toLowerCase();
+const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
+const GROQ_MODELS = (process.env.GROQ_MODEL || 'llama-3.3-70b-versatile,openai/gpt-oss-120b')
+  .split(',').map(function (s) { return s.trim(); }).filter(Boolean);
 const PER_IP_HOURLY = Number(process.env.PER_IP_HOURLY || 30);
 
 const usage = { day: todayISO(), count: 0 };
@@ -62,14 +66,16 @@ function readBody(req, limit) {
 }
 
 function cleanMessages(input) {
+  if (typeof input === 'string') input = [{ role: 'user', text: input }];
   const list = Array.isArray(input) ? input : [];
   return list
     .filter(function (m) { return m && typeof m.text === 'string' && m.text.trim(); })
     .slice(-10)
     .map(function (m) {
+      const raw = m.text != null ? m.text : (m.content != null ? m.content : m.message);
       return {
         role: m.role === 'assistant' || m.role === 'model' ? 'model' : 'user',
-        text: String(m.text).slice(0, 1500)
+        text: String(raw).slice(0, 1500)
       };
     });
 }
@@ -95,6 +101,26 @@ async function gemini(messages, model) {
   return { status: res.status, text: text };
 }
 
+async function groq(messages, model) {
+  const sys = SYSTEM_PROMPT + '\n\nمهم: رجّع JSON بس بالشكل ده بالظبط: {"type":"chat"|"plan","reply":"نص الرد","plan":{"subjects":[{"name":"اسم المادة","count":عدد المحاضرات}],"endDate":"YYYY-MM-DD","weekdays":[0-6]}}. لو مش خطة، سيب plan بره أو null.';
+  const body = {
+    model: model,
+    messages: [{ role: 'system', content: sys }].concat(messages.map(function (m) {
+      return { role: m.role === 'model' ? 'assistant' : 'user', content: m.text };
+    })),
+    temperature: 0.4,
+    max_tokens: 1200,
+    response_format: { type: 'json_object' }
+  };
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer ' + API_KEY },
+    body: JSON.stringify(body)
+  });
+  const text = await res.text();
+  return { status: res.status, text: text };
+}
+
 function parseModelJson(raw) {
   try { return JSON.parse(raw); } catch (e) {}
   const m = /\{[\s\S]*\}/.exec(raw || '');
@@ -109,7 +135,7 @@ const server = http.createServer(async function (req, res) {
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
   if (req.method === 'GET' && (req.url === '/' || req.url === '/health')) {
-    return send(res, 200, { ok: true, service: 'rafiq-ai', key: !!API_KEY, model: MODELS[0], usedToday: usage.count, cap: DAILY_CAP });
+    return send(res, 200, { ok: true, service: 'rafiq-ai', provider: PROVIDER, key: !!API_KEY, model: PROVIDER === 'groq' ? GROQ_MODELS[0] : MODELS[0], usedToday: usage.count, cap: DAILY_CAP });
   }
 
   if (req.method !== 'POST' || req.url !== '/chat') {
@@ -135,7 +161,11 @@ const server = http.createServer(async function (req, res) {
     return send(res, 400, { error: 'bad_body' });
   }
 
-  const messages = cleanMessages(payload.messages);
+  const messages = cleanMessages(
+    payload.messages != null ? payload.messages
+      : (payload.message != null ? payload.message
+        : (payload.prompt != null ? payload.prompt : payload.q))
+  );
   if (!messages.length) return send(res, 400, { error: 'empty' });
 
   messages[0] = { role: 'user', text: 'النهاردة: ' + todayISO() + ' (توقيت القاهرة).\n\n' + messages[0].text };
@@ -143,10 +173,11 @@ const server = http.createServer(async function (req, res) {
   bumpUsage();
 
   let lastErr = null;
-  for (const model of MODELS) {
+  const MODEL_LIST = PROVIDER === 'groq' ? GROQ_MODELS : MODELS;
+  for (const model of MODEL_LIST) {
     let r;
     try {
-      r = await gemini(messages, model);
+      r = PROVIDER === 'groq' ? await groq(messages, model) : await gemini(messages, model);
     } catch (e) {
       lastErr = { status: 0, message: String(e && e.message || e) };
       continue;
@@ -159,9 +190,15 @@ const server = http.createServer(async function (req, res) {
     }
     let data;
     try { data = JSON.parse(r.text); } catch (e) { lastErr = { status: 502 }; continue; }
-    const cand = (data.candidates || [])[0];
-    const part = cand && cand.content && (cand.content.parts || [])[0];
-    const raw = part && part.text;
+    let raw;
+    if (PROVIDER === 'groq') {
+      const ch = (data.choices || [])[0];
+      raw = ch && ch.message && ch.message.content;
+    } else {
+      const cand = (data.candidates || [])[0];
+      const part = cand && cand.content && (cand.content.parts || [])[0];
+      raw = part && part.text;
+    }
     const parsed = parseModelJson(raw);
     if (!parsed || !parsed.reply) { lastErr = { status: 502, message: 'bad_model_json' }; continue; }
 
@@ -183,6 +220,9 @@ const server = http.createServer(async function (req, res) {
     return send(res, 200, out);
   }
 
+  if (lastErr && (lastErr.status === 401 || lastErr.status === 403)) {
+    return send(res, 502, { error: 'auth', reply: 'مفتاح المساعد محتاج تحديث من الإدارة. جرب تاني بعد شوية.' });
+  }
   if (lastErr && lastErr.status === 429) {
     return send(res, 429, { error: 'quota', reply: 'المساعد مشغول دلوقتي (ضغط على الحد المجاني). جرب كمان دقيقة.' });
   }
