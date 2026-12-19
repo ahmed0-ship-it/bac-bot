@@ -1,0 +1,14 @@
+{
+  "name": "rafiq-ai",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AI assistant service for Rafiq Al-Bakaloria (chat + backlog plan)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test-plan.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
