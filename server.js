@@ -16,6 +16,13 @@ const GROQ_MODEL = process.env.GROQ_MODEL || 'llama-3.3-70b-versatile';
 const GROQ_MODELS = (process.env.GROQ_MODEL || 'llama-3.3-70b-versatile,openai/gpt-oss-120b')
   .split(',').map(function (s) { return s.trim(); }).filter(Boolean);
 const PER_IP_HOURLY = Number(process.env.PER_IP_HOURLY || 30);
+/* أنواع الموديلات اللي الواجهة بتعرضها (fast / smart / newest / groq) — كل نوع ليه موديل على Groq */
+const MODEL_MAP = {
+  fast: process.env.GROQ_MODEL_FAST || 'openai/gpt-oss-20b',
+  smart: process.env.GROQ_MODEL_SMART || 'openai/gpt-oss-120b',
+  newest: process.env.GROQ_MODEL_NEWEST || 'qwen/qwen3.8-27b',
+  groq: process.env.GROQ_MODEL_GROQ || 'openai/gpt-oss-120b'
+};
 
 const usage = { day: todayISO(), count: 0 };
 const ipHits = new Map();
@@ -173,7 +180,12 @@ const server = http.createServer(async function (req, res) {
   bumpUsage();
 
   let lastErr = null;
-  const MODEL_LIST = PROVIDER === 'groq' ? GROQ_MODELS : MODELS;
+  const wantModel = String((payload && payload.model) || '').toLowerCase().trim();
+  let MODEL_LIST = PROVIDER === 'groq' ? GROQ_MODELS : MODELS;
+  if (PROVIDER === 'groq' && MODEL_MAP[wantModel]) {
+    const picked = MODEL_MAP[wantModel];
+    MODEL_LIST = [picked].concat(GROQ_MODELS.filter(function (m) { return m !== picked; }));
+  }
   for (const model of MODEL_LIST) {
     let r;
     try {
@@ -185,7 +197,7 @@ const server = http.createServer(async function (req, res) {
     if (r.status === 429) { lastErr = { status: 429 }; continue; }
     if (r.status !== 200) {
       lastErr = { status: r.status, message: String(r.text || '').slice(0, 300) };
-      if (r.status === 400 || r.status === 403) break;
+      if (r.status === 403) break;
       continue;
     }
     let data;
